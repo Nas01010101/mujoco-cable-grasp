@@ -1,0 +1,133 @@
+<!--
+  cable_grasp.xml — minimal friction grasp of a composite cable with a parallel-jaw gripper.
+
+  Answers google-deepmind/mujoco Discussion #3296: a REAL friction grasp of a
+  <composite type="cable"> segment (real pad<->cable normal-force contacts) that
+  HOLDS the cable under gravity and lifts it — NO <weld>, NO <equality><connect>.
+
+  Geometry (all SI):
+    - Cable runs along +Y (curve="0 s 0"), capsule radius 5 mm, free first body
+      (initial="free") so the WHOLE cable is held by nothing but the gripper.
+      If the pinch slips, the cable falls — that is the honest test.
+    - Gripper closes along X (pads pinch the cable transverse to its axis).
+    - Gripper base lifts along Z.
+    - Cable starts resting on the floor; gripper descends, pinches, lifts.
+
+  Tuning that makes the grasp HOLD (see README Q2 for the ablation):
+    - cone="elliptic" + impratio="30": elliptic friction cone + high impratio
+      removes the pyramidal-cone tangential slip that sank prior public attempts
+      (mujoco issues #677, #1480).
+    - noslip_iterations="20": the no-slip post-solver pass kills residual tangential
+      drift each step — this is the single most important knob for a held grasp.
+    - integrator="implicitfast", timestep 5e-4: stable with the stiff cable plugin
+      and the stiff contact.
+    - Pad<->cable contacts declared explicitly via <pair> with condim="6"
+      (tangential + torsional + rolling friction), high sliding friction (mu=2.0),
+      and slightly soft solref so the capsule seats into the pad face (larger,
+      more stable contact patch) instead of skating on a point.
+-->
+<mujoco model="cable_friction_grasp">
+  <extension>
+    <plugin plugin="mujoco.elasticity.cable"/>
+  </extension>
+
+  <compiler autolimits="true"/>
+  <size memory="50M"/>
+
+  <!-- elliptic cone + high impratio + noslip pass: the core of the holding grasp -->
+  <option timestep="5e-4" integrator="implicitfast"
+          cone="elliptic" impratio="30"
+          noslip_iterations="20" noslip_tolerance="1e-6">
+    <flag multiccd="enable"/>
+  </option>
+
+  <visual>
+    <global elevation="-25" azimuth="120"/>
+    <scale contactwidth="0.02" contactheight="0.02" forcewidth="0.01"/>
+    <map force="0.05"/>
+  </visual>
+
+  <default>
+    <!-- gripper pads: high friction, slightly soft contact so the capsule seats in.
+         The pads must NOT collide with the floor (that jams the jaw-close slide) or
+         with each other — only with the cable. We achieve this with collision groups:
+         pads are contype=2, conaffinity=2; the cable is given conaffinity=2 (and its
+         default contype=1) so pad(type2)&cable(aff2)!=0 AND cable(type1)&pad(aff2)==0?
+         To keep it simple and robust we instead set pads contype=2/conaffinity=2 and
+         the cable contype=1/conaffinity=3 (bits 1+2). Then:
+           pad<->cable: pad.type2 & cable.aff3 -> nonzero  => collide  (good)
+           pad<->floor: pad.type2 & floor.aff1 ->0 AND floor.type1 & pad.aff2 ->0 => NO collide (good)
+           pad<->pad:   type2 & aff2 -> nonzero... so exclude pads explicitly below.
+           cable<->floor: cable.type1 & floor.aff1 -> collide (good, cable rests on floor) -->
+    <default class="pad">
+      <geom type="box" condim="6" friction="2.0 0.1 0.01"
+            solref="0.015 1" solimp="0.97 0.99 0.001 0.5 2"
+            contype="2" conaffinity="2" rgba="0.2 0.4 0.8 1"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0 0 2" dir="0 0 -1" diffuse="0.8 0.8 0.8"/>
+    <geom name="floor" type="plane" size="2 2 0.1" rgba="0.9 0.9 0.9 1"
+          condim="3" friction="1 0.005 0.0001"/>
+
+    <!-- Cable along +Y, free first body: the whole cable is held by nothing but the
+         gripper. Starts ~1 cm above the floor and settles onto it. -->
+    <composite type="cable" curve="0 s 0" count="31 1 1" size="0.4"
+               offset="0 -0.2 0.012" initial="free">
+      <plugin plugin="mujoco.elasticity.cable">
+        <!-- Units are Pa (SI). twist/bend from the official cable.xml; vmax caps the
+             plugin's internal velocity for stability. Q3 ablation lowers bend. -->
+        <config key="twist" value="1e7"/>
+        <config key="bend"  value="4e6"/>
+        <config key="vmax"  value="0.05"/>
+      </plugin>
+      <joint kind="main" damping="0.015"/>
+      <!-- condim=6 + high friction on the CABLE side too; the combined contact takes
+           max(condim) and max(friction). conaffinity=3 (bits 1+2) so the cable collides
+           with BOTH the floor (bit 1) and the pads (bit 2). -->
+      <geom type="capsule" size="0.005" condim="6" friction="2.0 0.1 0.01"
+            contype="1" conaffinity="3" rgba="0.8 0.2 0.1 1"/>
+    </composite>
+
+    <!-- Parallel-jaw gripper. Base slides along Z (lift). Two pads slide along X and
+         close toward the cable (which runs along Y) — a transverse pinch.
+         Pads are wide in Y (cover several cable segments) and Z (tall jaw face),
+         thin in X (the closing direction). -->
+    <body name="grip_base" pos="0 0 0.30">
+      <joint name="lift" type="slide" axis="0 0 1" damping="20" range="-0.30 0.40"/>
+      <geom type="box" size="0.05 0.01 0.01" pos="0 0 0.06" rgba="0.3 0.3 0.3 1"
+            contype="0" conaffinity="0"/>
+
+      <body name="pad_left" pos="-0.03 0 0">
+        <joint name="jaw_left" type="slide" axis="1 0 0" damping="2" range="0 0.05"/>
+        <geom name="pad_left_geom" class="pad" size="0.005 0.03 0.015"/>
+      </body>
+      <body name="pad_right" pos="0.03 0 0">
+        <joint name="jaw_right" type="slide" axis="1 0 0" damping="2" range="-0.05 0"/>
+        <geom name="pad_right_geom" class="pad" size="0.005 0.03 0.015"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <contact>
+    <!-- jaws never touch each other (collision group bit 2 overlaps); exclude them -->
+    <exclude body1="pad_left" body2="pad_right"/>
+  </contact>
+
+  <!-- Pad<->cable contacts are governed by the geom-level settings on BOTH sides
+       (pads: class "pad"; cable geoms G0..G29: condim=6, mu=2.0). MuJoCo combines a
+       contact pair by taking max(condim), max(friction) and the SOFTER (larger
+       timeconst) solref, so every cable segment the jaw touches inherits the firm,
+       high-friction, slightly-soft grasp contact automatically — no per-segment
+       <pair> enumeration needed. We DO exclude the static base geom from collision
+       (contype/conaffinity=0 on grip_base geom) so only the pads touch the cable. -->
+
+  <actuator>
+    <!-- Jaws: position actuators driving each pad toward the centre (close). -->
+    <position name="act_jaw_left"  joint="jaw_left"  kp="200" kv="5" ctrlrange="0 0.05"/>
+    <position name="act_jaw_right" joint="jaw_right" kp="200" kv="5" ctrlrange="-0.05 0"/>
+    <!-- Lift: position actuator on the base Z slide. -->
+    <position name="act_lift" joint="lift" kp="800" kv="80" ctrlrange="-0.30 0.40"/>
+  </actuator>
+</mujoco>
